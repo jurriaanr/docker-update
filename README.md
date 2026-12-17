@@ -147,6 +147,21 @@ auto:
 	@./Update-DockerImages.ps1 -Auto
 ```
 
+## Checking published PHP versions
+
+`Test-PhpImages.ps1` reports which PHP version each published `jurriaanr/php`, `jurriaanr/frankenphp` and `jurriaanr/frankenphp-worker` image contains, and compares it with the newest upstream PHP release for that minor version. Run it after a PHP security release to see what still needs rebuilding, and again after the push to confirm.
+
+```bash
+./Test-PhpImages.ps1                    # all three tools, every version folder + :latest
+./Test-PhpImages.ps1 -Tools php         # just jurriaanr/php
+./Test-PhpImages.ps1 -OutputMarkdown report.md
+```
+
+- The image list comes from the same version folders this repo builds, so it follows when a version is added or archived. To check other images, pass `-Images` from inside PowerShell (`./Test-PhpImages.ps1 -Images 'php:8.4-fpm','jurriaanr/frankenphp:8.5'`); a comma list typed in bash reaches the script as one string.
+- The PHP version is read from the image metadata on Docker Hub (`PHP_VERSION`), so nothing is pulled or run.
+- Upstream versions come from the release tags in the php-src repository, not from php.net's releases feed, which can lag hours behind a release.
+- Exit code is `0` when every image is up to date and `2` otherwise (outdated, ahead of upstream, or not found), so it can gate a CI job. It needs `git` and Docker with `buildx` on the `$PATH`.
+
 ## Requirements
 
 - PowerShell 7+ (`pwsh`) — the script uses three-argument `Join-Path` is avoided for compatibility, but array-based operators require 7+
