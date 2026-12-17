@@ -270,47 +270,55 @@ function Invoke-ToolBuild {
         $baseWarnings = @(Get-StaleBaseImages -DockerfilePath (Join-Path $f.Path 'Dockerfile'))
         foreach ($w in $baseWarnings) { Write-WarnMsg $w }
 
+        $pushTargets = @($remote)
+        if ($isLatest) { $pushTargets += "jurriaanr/${ToolName}:latest" }
+
+        # Build + tag. A failure here skips this image (nothing gets pushed)
+        # but the remaining versions are still built.
         try {
             Push-Location $f.Path
 
             Invoke-Step "docker image build --pull --network=host -t $tagBase ." {
                 docker image build --pull --network=host -t $tagBase .
             }
-            Invoke-Step "docker image tag $tagBase $remote" {
-                docker image tag $tagBase $remote
-            }
-            if ($DoPush) {
-                Invoke-Step "docker push $remote" {
-                    docker push $remote
+            foreach ($target in $pushTargets) {
+                Invoke-Step "docker image tag $tagBase $target" {
+                    docker image tag $tagBase $target
                 }
             }
-
-            if ($isLatest) {
-                $remoteLatest = "jurriaanr/${ToolName}:latest"
-                Invoke-Step "docker image tag $tagBase $remoteLatest" {
-                    docker image tag $tagBase $remoteLatest
-                }
-                if ($DoPush) {
-                    Invoke-Step "docker push $remoteLatest" {
-                        docker push $remoteLatest
-                    }
-                }
-            }
-
-            $versionAfter = Get-SoftwareVersion -ToolName $ToolName -LocalTag $tagBase
-            Write-Ok "$($f.Name) done"
-            $results += [pscustomobject]@{ Tool = $ToolName; Name = $f.Name; Status = 'ok'; Error = $null; VersionBefore = $versionBefore; VersionAfter = $versionAfter; BaseWarnings = $baseWarnings }
         }
         catch {
-            Write-ErrMsg "$($f.Name) FAILED: $_"
-            $results += [pscustomobject]@{ Tool = $ToolName; Name = $f.Name; Status = 'failed'; Error = "$_"; VersionBefore = $versionBefore; VersionAfter = $null; BaseWarnings = $baseWarnings }
-            if ((Get-Location).Path -eq $f.Path) { Pop-Location }
-            Write-Host ""
-            Write-ErrMsg "Aborting remaining $ToolName builds."
-            break
+            Write-ErrMsg "$($f.Name) BUILD FAILED: $_ (not pushed; continuing with the next build)"
+            $results += [pscustomobject]@{ Tool = $ToolName; Name = $f.Name; Status = 'failed'; Error = "$_"; VersionBefore = $versionBefore; VersionAfter = $null; BaseWarnings = $baseWarnings; FailedPushes = @(); PushRetried = $false }
+            continue
         }
         finally {
             if ((Get-Location).Path -eq $f.Path) { Pop-Location }
+        }
+
+        $versionAfter = Get-SoftwareVersion -ToolName $ToolName -LocalTag $tagBase
+
+        # Push. Failed pushes are collected and retried once at the end of the run.
+        $failedPushes = @()
+        if ($DoPush) {
+            foreach ($target in $pushTargets) {
+                try {
+                    Invoke-Step "docker push $target" {
+                        docker push $target
+                    }
+                }
+                catch {
+                    Write-ErrMsg "push of $target failed: $_ (will retry at end of run)"
+                    $failedPushes += $target
+                }
+            }
+        }
+
+        if ($failedPushes.Count -gt 0) {
+            $results += [pscustomobject]@{ Tool = $ToolName; Name = $f.Name; Status = 'push-failed'; Error = "push failed: $($failedPushes -join ', ')"; VersionBefore = $versionBefore; VersionAfter = $versionAfter; BaseWarnings = $baseWarnings; FailedPushes = $failedPushes; PushRetried = $false }
+        } else {
+            Write-Ok "$($f.Name) done"
+            $results += [pscustomobject]@{ Tool = $ToolName; Name = $f.Name; Status = 'ok'; Error = $null; VersionBefore = $versionBefore; VersionAfter = $versionAfter; BaseWarnings = $baseWarnings; FailedPushes = @(); PushRetried = $false }
         }
     }
 
@@ -408,6 +416,37 @@ try {
         $allResults += Invoke-ToolBuild -ToolName $Tool -InteractiveSelection:$true -DoPush:$doPush
     }
 
+    # --- retry failed pushes (some time has passed since the first attempt) ---
+    $pushRetries = @($allResults | Where-Object { $_.Status -eq 'push-failed' })
+    if ($pushRetries.Count -gt 0) {
+        Write-Host ""
+        Write-Info "Retrying $($pushRetries.Count) failed push(es)"
+        foreach ($r in $pushRetries) {
+            $stillFailed = @()
+            foreach ($target in $r.FailedPushes) {
+                try {
+                    Invoke-Step "docker push $target" {
+                        docker push $target
+                    }
+                    Write-Ok "$target pushed on retry"
+                }
+                catch {
+                    Write-ErrMsg "push of $target failed again: $_"
+                    $stillFailed += $target
+                }
+            }
+            $r.PushRetried  = $true
+            $r.FailedPushes = $stillFailed
+            if ($stillFailed.Count -eq 0) {
+                $r.Status = 'ok'
+                $r.Error  = $null
+            } else {
+                $r.Status = 'failed'
+                $r.Error  = "push failed after retry: $($stillFailed -join ', ') (image is built locally; run docker push to publish)"
+            }
+        }
+    }
+
     # --- summary ---
     Write-Host ""
     Write-Info "Summary"
@@ -417,7 +456,7 @@ try {
         foreach ($r in $allResults) {
             $label = "$($r.Tool)/$($r.Name)"
             switch ($r.Status) {
-                'ok'      { Write-Ok $label }
+                'ok'      { if ($r.PushRetried) { Write-Ok "$label (pushed on retry)" } else { Write-Ok $label } }
                 'skipped' { Write-WarnMsg "$label — $($r.Error)" }
                 default   { Write-ErrMsg "$label — $($r.Error)" }
             }

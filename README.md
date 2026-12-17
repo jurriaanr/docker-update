@@ -114,9 +114,10 @@ Before pushing, the script runs `docker info` to check for an authenticated sess
 
 ## Behavior on errors
 
-- A failed build within a tool aborts remaining builds **for that tool**
-- In `-Auto` mode, failure in one tool doesn't prevent the next tool from running
-- Exit code is `0` on all-success, `1` if any build failed
+- A failed build is never pushed, but the run continues with the remaining versions and tools
+- A failed push doesn't stop the run either; every failed push is retried once at the end of the run, after all builds are done (giving a temporary registry or network hiccup time to clear)
+- A push that still fails after the retry marks that build as failed; the image is still built locally, so a plain `docker push <tag>` publishes it later
+- Exit code is `0` on all-success, `1` if any build or push failed
 - Summary at the end lists each attempted build with its status
 
 ## Partial setups
